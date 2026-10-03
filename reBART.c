@@ -70,6 +70,7 @@ static UINT8     g_want_n = 0;
 static UINT8     g_want_orig = 0;
 static UINT8     g_got_n = 0;
 static UINT64    g_old_vbar = 0;
+static UINT64    g_old_size = 0;
 static UINT64    g_new_vbar = 0;
 
 static UINT64    g_turing_bar0 = 0;
@@ -246,7 +247,7 @@ static BOOLEAN bump_turing_straps(UINT32 gpu, UINT64 touud)
     CFG32(gpu + 0x14) = sav_lo;
     CFG32(gpu + 0x18) = sav_hi;
 
-    if (size <= 0x10000000ULL || size >= g_top || g_top - size < touud) {
+    if (size <= 0x10000000ULL || size >= g_top || ((g_top - size) & ~(size - 1)) < touud) {
         CFG16(gpu + PCI_CMD) = cmd | CMD_MEM;
         MM32(bar0 + STRAPS_OFF + STRAP0) = s0;
         MM32(bar0 + STRAPS_OFF + STRAP1) = s1;
@@ -286,10 +287,11 @@ static void resolve_ceil(void)
 static void do_resize(UINT32 gpu)
 {
     UINT32 cap, vbar = 0, b;
-    UINT64 touud, top, cur, win_lo;
+    UINT64 touud, top, cur, win_lo, szb;
     UINT16 cmd;
 
     g_got_n = 0;                // reset per gpu
+    g_old_size = 0;
     g_turing_strapped = FALSE;
 
     touud = CFG64(HOST_BDF + TOUUD_REG) & 0x7FFFFFFFFFULL;
@@ -334,24 +336,30 @@ static void do_resize(UINT32 gpu)
 
         if (n > 19) n = 19;
 
-        while (n > 0) {  // top anchored has to clear TOUUD
-            UINT64 szb = 1ULL << (n + 20);
-            if (szb < g_top && g_top - szb >= touud) break;
+        while (n > 0) {
+            szb = 1ULL << (n + 20);
+            top = (g_top - szb) & ~(szb - 1);
+            if (((sizes >> n) & 1) && szb < g_top && top >= touud) break;
             n--;
         }
-
-        while (n > 0 && !((sizes >> n) & 1))
-            n--;
         if (!n) return;
 
         g_got_n = n;
-        top = g_top - (1ULL << (n + 20));
+        g_old_size = 1ULL << (((CFG32(gpu + ctrl) & REBAR_SIZE_MASK) >> REBAR_SIZE_SH) + 20);
 
         cmd = CFG16(gpu + PCI_CMD);
         CFG16(gpu + PCI_CMD) = cmd & ~CMD_MEM;
         CFG32(gpu + ctrl) = (CFG32(gpu + ctrl) & ~REBAR_SIZE_MASK) | ((n << REBAR_SIZE_SH) & REBAR_SIZE_MASK);
     }
     else {
+        UINT16 c0 = CFG16(gpu + PCI_CMD);
+        UINT32 bl = CFG32(gpu + 0x14), bh = CFG32(gpu + 0x18);
+        CFG16(gpu + PCI_CMD) = c0 & ~CMD_MEM;
+        CFG32(gpu + 0x14) = 0xFFFFFFFF; CFG32(gpu + 0x18) = 0xFFFFFFFF;
+        g_old_size = ~(((UINT64)CFG32(gpu + 0x18) << 32) | (CFG32(gpu + 0x14) & 0xFFFFFFF0)) + 1;
+        CFG32(gpu + 0x14) = bl; CFG32(gpu + 0x18) = bh;
+        CFG16(gpu + PCI_CMD) = c0;
+
         if (!bump_turing_straps(gpu, touud)) return;
 
         vbar = 0x14;
@@ -359,7 +367,8 @@ static void do_resize(UINT32 gpu)
 
         //low nibble of a 64 bit pref bar is 0xC mask it off
         g_old_vbar = ((UINT64)CFG32(gpu + vbar + 4) << 32) | (CFG32(gpu + vbar) & 0xFFFFFFF0);
-        top = g_top - (1ULL << (g_got_n + 20));
+        szb = 1ULL << (g_got_n + 20);
+        top = (g_top - szb) & ~(szb - 1);
         cmd = CFG16(gpu + PCI_CMD);
         CFG16(gpu + PCI_CMD) = cmd & ~CMD_MEM;
     }
@@ -455,7 +464,7 @@ static void EFIAPI on_ready_to_boot(EFI_EVENT evt, void *ctx)
         }
 
         // repoint the framebuffer only for the gpu that owns the console
-        if (g_got_n && old_fb >= g_old_vbar && old_fb - g_old_vbar < 0x100000000ULL)
+        if (g_got_n && old_fb >= g_old_vbar && old_fb - g_old_vbar < g_old_size)
             gop->Mode->FrameBufferBase = g_new_vbar + (old_fb - g_old_vbar);
 
         if (g_turing_strapped) {
