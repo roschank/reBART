@@ -38,6 +38,7 @@
 [BuildOptions]
   GCC:*_CLANGDWARF_*_CC_FLAGS = -Oz
   GCC:*_CLANGDWARF_*_DLINK_FLAGS = -Wl,-z,common-page-size=0x40 -Wl,-z,max-page-size=0x40
+  GCC:*_CLANGDWARF_*_DLINK2_FLAGS = -Oz
 
 [Components]
   reBART/reBART.inf

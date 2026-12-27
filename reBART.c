@@ -284,10 +284,43 @@ static void resolve_ceil(void)
     }
 }
 
+static void place_bars(UINT32 fn, UINT32 skip, UINT64 *cur, UINT64 touud)
+{
+    UINT32 b, nbars = ((CFG32(fn + 0x0C) >> 16) & 0x7F) ? 1 : 6; // a bridge can have a 64 bit BAR only at BAR0
+
+    for (b = 0; b < nbars;) {
+        UINT32 off = 0x10 + b * 4;
+        UINT32 lo = CFG32(fn + off);
+        BOOLEAN is_64 = !(lo & 1) && (lo & 6) == 4;
+
+        if ((lo & 0xF) == 0xC && off != skip) {
+            UINT32 hi = CFG32(fn + off + 4);
+            UINT16 cmd = CFG16(fn + PCI_CMD);
+            UINT64 size, base;
+
+            CFG16(fn + PCI_CMD) = cmd & ~CMD_MEM;
+            CFG32(fn + off) = 0xFFFFFFFF;
+            CFG32(fn + off + 4) = 0xFFFFFFFF;
+            size = ~(((UINT64)CFG32(fn + off + 4) << 32) | (CFG32(fn + off) & 0xFFFFFFF0)) + 1;
+            base = (*cur - size) & ~(size - 1); //align down under cur
+
+            if (size && size < *cur && base >= touud) {
+                lo = (UINT32)base | 0xC;
+                hi = (UINT32)(base >> 32);
+                *cur = base;
+            }
+            CFG32(fn + off) = lo;
+            CFG32(fn + off + 4) = hi;
+            CFG16(fn + PCI_CMD) = cmd;
+        }
+        b += is_64 ? 2 : 1;
+    }
+}
+
 static void do_resize(UINT32 gpu)
 {
     UINT32 cap, vbar = 0, b;
-    UINT64 touud, top, cur, win_lo, szb;
+    UINT64 touud, top, cur, szb;
     UINT16 cmd;
 
     g_got_n = 0;                // reset per gpu
@@ -360,13 +393,14 @@ static void do_resize(UINT32 gpu)
         CFG32(gpu + 0x14) = bl; CFG32(gpu + 0x18) = bh;
         CFG16(gpu + PCI_CMD) = c0;
 
+        if ((bl & 0xF) != 0xC) return; // must be 64 bit prefetchable
+
+        // from the copy made above: once the straps enlarge the BAR its low address bits read 0
+        g_old_vbar = ((UINT64)bh << 32) | (bl & 0xFFFFFFF0);
+
         if (!bump_turing_straps(gpu, touud)) return;
 
         vbar = 0x14;
-        if ((CFG32(gpu + vbar) & 0xF) != 0xC) return;
-
-        //low nibble of a 64 bit pref bar is 0xC mask it off
-        g_old_vbar = ((UINT64)CFG32(gpu + vbar + 4) << 32) | (CFG32(gpu + vbar) & 0xFFFFFFF0);
         szb = 1ULL << (g_got_n + 20);
         top = (g_top - szb) & ~(szb - 1);
         cmd = CFG16(gpu + PCI_CMD);
@@ -378,49 +412,32 @@ static void do_resize(UINT32 gpu)
     CFG32(gpu + vbar + 4) = (UINT32)(top >> 32);
 
     cur = top;
-    win_lo = top;
+    place_bars(gpu, vbar, &cur, touud);
 
-    for (b = 0; b < 6;) {
-        UINT32 off = 0x10 + b * 4;
-        UINT32 lo = CFG32(gpu + off);
-        BOOLEAN is_64 = !(lo & 1) && (lo & 6) == 4;
-
-        if ((lo & 0xF) == 0xC && off != vbar) {
-            UINT32 sav_lo = lo, sav_hi = CFG32(gpu + off + 4);
-            UINT64 mask, size;
-            BOOLEAN placed = FALSE;
-
-            CFG32(gpu + off) = 0xFFFFFFFF;
-            CFG32(gpu + off + 4) = 0xFFFFFFFF;
-            mask = ((UINT64)CFG32(gpu + off + 4) << 32) | (CFG32(gpu + off) & 0xFFFFFFF0);
-            size = ~mask + 1;
-
-            if (size && size < cur) {
-                UINT64 base = (cur - size) & ~(size - 1);	// align down under cur
-                if (base >= touud && base < cur) {
-                    CFG32(gpu + off)     = (UINT32)((base & 0xFFFFFFF0ULL) | 0xC);
-                    CFG32(gpu + off + 4) = (UINT32)(base >> 32);
-                    cur = base;
-                    win_lo = base;
-                    placed = TRUE;
-                }
-            }
-            if (!placed) {	// doesn't fit up high leave it where it was
-                CFG32(gpu + off) = sav_lo;
-                CFG32(gpu + off + 4) = sav_hi;
-            }
+    if ((CFG32((gpu & ~0x7000U) + 0x0C) >> 16) & 0x80) {
+        for (b = 0; b < 8; b++) {
+            UINT32 fn = (gpu & ~0x7000U) | (b << 12);
+            if (fn != gpu && CFG32(fn) != 0xFFFFFFFF) place_bars(fn, 0, &cur, touud);
         }
-        b += is_64 ? 2 : 1;
     }
 
-    // open the prefetch window on every bridge from root down to the gpu
+    // a bridge below root port can have its own 64 bit prefetchable BAR
     {
+        UINT64 lo[MAX_BRIDGES];
         UINT32 bi, br;
+
+        for (bi = g_path_n; bi-- > 0;) {
+            cur &= ~0xFFFFFULL;
+            lo[bi] = cur;
+            if (bi) place_bars(g_path[bi], 0, &cur, touud);
+        }
+
+        // open each bridge's prefetch window from the lowest thing under it up to the top
         for (bi = 0; bi < g_path_n; bi++) {
             br = g_path[bi];
-            CFG16(br + 0x24) = (UINT16)(((win_lo >> 16) & 0xFFF0) | 1);
+            CFG16(br + 0x24) = (UINT16)(((lo[bi] >> 16) & 0xFFF0) | 1);
             CFG16(br + 0x26) = (UINT16)((((g_top - 1) >> 16) & 0xFFF0) | 1);
-            CFG32(br + 0x28) = (UINT32)(win_lo >> 32);
+            CFG32(br + 0x28) = (UINT32)(lo[bi] >> 32);
             CFG32(br + 0x2C) = (UINT32)((g_top - 1) >> 32);
             CFG16(br + PCI_CMD) = CFG16(br + PCI_CMD) | CMD_MEM;
         }
@@ -429,7 +446,7 @@ static void do_resize(UINT32 gpu)
     // decode back on for the gpu
     CFG16(gpu + PCI_CMD) = cmd | CMD_MEM;
 
-    g_top = win_lo; // next gpu stacks below this one
+    g_top = cur; // next gpu stacks below this one
 }
 
 static void EFIAPI on_ready_to_boot(EFI_EVENT evt, void *ctx)
