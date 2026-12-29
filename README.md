@@ -25,47 +25,31 @@ and moves the GOP framebuffer to the new address so the OS boots with the BAR in
 
 Needs
 - [UEFITool](https://github.com/LongSoft/UEFITool/releases/tag/0.28.0) UEFITool 0.28.0
-- [AmiBoardInfoTool](https://github.com/xCuri0/AmiBoardInfoTool/releases) for DSDT
-- [rebart_dsdt_patch.exe](https://github.com/roschank/reBART/releases/download/0.1/rebart_dsdt_patch.exe) reBART DSDT patch
+- [rebart_dsdt_patch.exe](https://github.com/roschank/reBART/releases/download/0.2d/rebart_dsdt_patch.exe) reBART DSDT patch
 - **reBART.ffs** driver
 
-Before moving forward, ensure other ReBar UEFI modules (ReBarUEFI/NvStrapsReBar) are not present in the BIOS file.
+Start from the stock BIOS file. Other ReBar UEFI modules (ReBarUEFI/NvStrapsReBar) or an already patched DSDT must not be in it.
 
 ### 1) Patch the DSDT
+
+### Below DSDT patching is for 8 series only. Others may refer [DSDT Patching](https://github.com/xCuri0/ReBarUEFI/wiki/DSDT-Patching) 
 
 - Open your BIOS file in UEFITool
 - Press Ctrl+F, click the **GUID** tab, paste
    `9F3A0016-AE55-4288-829D-D22FD344C347`, and press OK
 - Double click the result to jump to it. Click the arrows to expand it until you see a line that says **PE32 image section**
 - Right-click **PE32 image section** > **Extract body**, and save it as `AmiBoardInfo.efi`.
-- Open a command prompt and run:
-
-   ```
-   AmiBoardInfoTool -a AmiBoardInfo.efi -d DSDT.aml
-   ```
-
-   You now have `DSDT.aml`
-
-### Below DSDT patching is for 8 series only. Others may refer [DSDT Patching](https://github.com/xCuri0/ReBarUEFI/wiki/DSDT-Patching) 
-
-**patch with `rebart_dsdt_patch.exe`**
 
 In command prompt run:
 
 ```
-rebart_dsdt_patch.exe DSDT.aml DSDTMod.aml
+rebart_dsdt_patch.exe AmiBoardInfo.efi AmiBoardInfoMod.efi
 ```
 
+`AmiBoardInfoMod.efi` must be exactly 4096 bytes larger than `AmiBoardInfo.efi`. If it isn't, don't use it
 ### 2) Put it back
 
-1. Put the patched table back into the module:
-
-   ```
-   AmiBoardInfoTool -a AmiBoardInfo.efi -d DSDTMod.aml -o AmiBoardInfoMod.efi
-   ```
-
-2. Back in UEFITool, right-click the same **PE32 image section** > **Replace
-   body**, and pick the new `AmiBoardInfoMod.efi`
+UEFITool, right-click the same **PE32 image section** > **Replace body**, and pick the new `AmiBoardInfoMod.efi`
 
 ### 3) Insert the reBART driver
    - **Find** File -> Search (Ctrl+F) -> GUID tab -> Header only search for 3C1DE39F-D207-408A-AACC-731CFB7F1DD7
